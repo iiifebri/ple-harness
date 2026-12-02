@@ -358,13 +358,22 @@ async def shorten(session, messages):
 
 
 async def has_deliverable(session, marker, step=0):
-  """Returns whether the agent has written any file since the run started.
+  """Returns whether the agent has written a real deliverable (fix F).
 
-  Checks the container paths that can hold a deliverable (the task world's
-  `/filesystem` and `/app` trees) for files newer than `marker`, a file
-  touched in the container at the start of the run. When `marker` is None
-  (the touch failed), falls back to looking for any submission.zip under
-  those trees. A failed check reports False so the draft prompt still fires.
+  Only a real deliverable counts: a file named `submission.zip`, or any
+  file inside a directory named `output`, under the task world's
+  `/filesystem` and `/app` trees (same roots, `-maxdepth 6`, and start
+  marker rule as before). Scratch files do NOT count: analysis scripts,
+  extracted text, or any other file the agent writes while working.
+
+  The old rule (any file newer than the marker) was fooled in the Dec 2
+  seismic retry: the agent's pdftotext output (work/txt/*.txt, steps 9-10)
+  made the check True at step 12, so the DRAFT nudge never fired, the
+  E2 re-fire never happened, and FINAL_GATED never fired — fix E was
+  neutralized even though the agent never wrote a deliverable. When
+  `marker` is None (the touch failed), the same name/path filter applies
+  without the `-newer` clause. A failed check reports False so the draft
+  prompt still fires.
 
   Args:
     session: Active `taskbridge.Session` for the task.
@@ -372,18 +381,22 @@ async def has_deliverable(session, marker, step=0):
     step: Agent step number, for the DELIVERABLE_CHECK log line.
 
   Returns:
-    True when a file written after the run started was found, else False.
+    True when a real deliverable file was found, else False.
   """
   check_started = time.monotonic()
+  # One find, two ways to be a deliverable: the zipped submission itself,
+  # or a draft file staged under an output/ directory (pre-zip work).
+  # The -o group keeps the -newer clause applying to both branches.
+  deliverable_filter = "\\( -name submission.zip -o -path '*/output/*' \\)"
   if marker is not None:
     command = (
         "find /filesystem /app -maxdepth 6 -type f -newer "
-        f"{marker} 2>/dev/null | head -1"
+        f"{marker} {deliverable_filter} 2>/dev/null | head -1"
     )
   else:
     command = (
-        "find /filesystem /app -maxdepth 6 -name submission.zip -type f"
-        " 2>/dev/null | head -1"
+        "find /filesystem /app -maxdepth 6 -type f "
+        f"{deliverable_filter} 2>/dev/null | head -1"
     )
   try:
     result = await session.exec(command)
