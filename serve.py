@@ -43,6 +43,10 @@ WRAP_UP = {
 }
 DRAFT_FRACTION = 0.5  # ask for a first draft once this share of time is used
 DRAFT_STEP = 12  # ask for a first draft once this many agent steps pass
+# Re-fire the DRAFT check this many steps after the last check while no
+# deliverable exists (E2). The first fire is unchanged (DRAFT_STEP or
+# DRAFT_FRACTION); re-fires stop permanently once a deliverable is found.
+DRAFT_REFIRE_EVERY = 10
 # Seconds a streamed turn may go without a token before it is aborted.
 FIRST_TOKEN_TIMEOUT = 600
 # Seconds create() may wait for response headers before the turn is
@@ -59,6 +63,16 @@ DRAFT = {
         " draft of every deliverable now (including submission.zip), then"
         " keep refining it. A draft on disk is worth far more than a"
         " perfect plan with no output."
+    ),
+}
+# Nudge sent when a text-only turn would otherwise end the run with no
+# deliverable on disk (E1). It shares the MAX_NUDGES budget with TURN_EMPTY.
+NO_DELIVERABLE = {
+    "role": "user",
+    "content": (
+        "No deliverable exists yet; continue with tool calls and write a"
+        " complete draft of every deliverable now (including submission.zip),"
+        " then keep refining it."
     ),
 }
 RESULT_CHARS = 20_000  # a longer tool result loses its middle
@@ -623,7 +637,9 @@ async def solve(session):
     raise
   except Exception:  # pylint: disable=broad-exception-caught
     marker = None
-  draft_sent = False
+  draft_sent = False  # the DRAFT check has fired at least once
+  draft_last_step = 0  # step of the last DRAFT check; 0 = never fired (E2)
+  draft_done = False  # True once a deliverable exists: stop checking (E2)
   while True:
     if step_started is not None:  # log the step that just finished
       await session.log(
@@ -639,19 +655,29 @@ async def solve(session):
          draft_sent=draft_sent, msgs=len(messages))
     if wrap_up and messages[-1:] != [WRAP_UP]:  # asked once, also on a retry
       messages.append(dict(WRAP_UP))
-    if not draft_sent and (
-        (
-            total is not None
-            and left is not None
-            and left < total * (1 - DRAFT_FRACTION)
-        )
-        or step >= DRAFT_STEP
+    # DRAFT check (E2): first fire as in v4 (step >= DRAFT_STEP or half the
+    # time used), then re-fire every DRAFT_REFIRE_EVERY steps while no
+    # deliverable exists. Stops permanently once a deliverable is found.
+    if not draft_done and (
+        (draft_last_step == 0 and (
+            (
+                total is not None
+                and left is not None
+                and left < total * (1 - DRAFT_FRACTION)
+            )
+            or step >= DRAFT_STEP
+        ))
+        or (draft_last_step > 0
+            and step - draft_last_step >= DRAFT_REFIRE_EVERY)
     ):
       draft_sent = True
+      draft_last_step = step
       deliverable = await has_deliverable(session, marker, step=step)
       _log("DRAFT_CHECK", step=step, time_left=left,
            has_deliverable=deliverable, fired=not deliverable)
-      if not deliverable:
+      if deliverable:
+        draft_done = True
+      else:
         messages.append(dict(DRAFT))
     try:  # a call still running when the wrap-up starts is stopped
       turn, cut, usage, finish_reason, chunks = await asyncio.wait_for(
@@ -694,11 +720,30 @@ async def solve(session):
     # call that comes back without its thought signature, which is one of the
     # endpoint's own fields.
     if wrap_up or not turn.get("tool_calls"):
-      if wrap_up or (turn.get("content") and not cut) or nudges == MAX_NUDGES:
+      if wrap_up or nudges == MAX_NUDGES:
+        # Wrap-up, or the shared nudge budget is spent: return whatever the
+        # model just said, even with no deliverable (documented fallback).
         await session.log(
             _step_line(step, step_wall, step_started, step_usage)
         )
         return session.final_message
+      if turn.get("content") and not cut:
+        # A text-only turn that looks like a final answer (E1): accept it
+        # only when a deliverable exists on disk. Without one, log the gate
+        # and nudge the model back to tool calls, sharing the MAX_NUDGES
+        # budget with TURN_EMPTY.
+        deliverable = await has_deliverable(session, marker, step=step)
+        if deliverable:
+          await session.log(
+              _step_line(step, step_wall, step_started, step_usage)
+          )
+          return session.final_message
+        _log("FINAL_GATED", step=step, nudges=nudges,
+             content_chars=len(turn.get("content") or ""))
+        nudges += 1
+        messages.append(turn)
+        messages.append(dict(NO_DELIVERABLE))
+        continue
       _log("TURN_EMPTY", step=step, finish_reason=finish_reason,
            chunks=chunks, content_chars=len(turn.get("content") or ""),
            tool_calls=len(turn.get("tool_calls") or []), nudges=nudges)
