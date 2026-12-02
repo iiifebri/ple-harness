@@ -45,6 +45,12 @@ DRAFT_FRACTION = 0.5  # ask for a first draft once this share of time is used
 DRAFT_STEP = 12  # ask for a first draft once this many agent steps pass
 # Seconds a streamed turn may go without a token before it is aborted.
 FIRST_TOKEN_TIMEOUT = 600
+# Seconds create() may wait for response headers before the turn is
+# aborted as StalledTurn (R1): the SDK's own 1800 s timeout hid a 63-minute
+# hang in batch C because fix C's 600 s guard only wraps stream.__anext__().
+CREATE_TIMEOUT_SEC = 300
+# Seconds stream.close() may take before it is abandoned (R3).
+CLOSE_TIMEOUT_SEC = 30
 DRAFT = {
     "role": "user",
     "content": (
@@ -78,11 +84,33 @@ MAX_OUTPUT_TOKENS = int(os.environ.get("MAX_OUTPUT_TOKENS", "32000"))
 CACHE_MARK = "claude" in MODEL.lower()
 
 # The evaluator sets OPENAI_BASE_URL and OPENAI_API_KEY for every model.
-# The SDK handles quick retries; recover() handles longer backoffs. Calls
-# stream, so bytes arrive continuously and the egress proxy's 30-minute idle
-# limit is never hit; a turn with no bytes for FIRST_TOKEN_TIMEOUT seconds is
-# aborted and retried. The 1800 s timeout is the outer bound.
-client = openai.AsyncOpenAI(max_retries=5, timeout=1800)
+# The SDK does no retries (max_retries=0, R2); recover() owns the whole
+# retry budget, so every failure surfaces there and is logged. Calls stream,
+# so bytes arrive continuously and the egress proxy's 30-minute idle limit is
+# never hit; a turn with no bytes for FIRST_TOKEN_TIMEOUT seconds is aborted
+# and retried, and a create() with no response headers for
+# CREATE_TIMEOUT_SEC seconds is aborted the same way (R1). The 1800 s
+# timeout is the outer bound.
+client = openai.AsyncOpenAI(max_retries=0, timeout=1800)
+
+
+def _log(event, **fields):
+  """Emits one stdout instrumentation line (fix D part 2).
+
+  Channel is stdout only: session.log() goes over the websocket and is lost
+  on kill -9, while `docker logs` captures stdout regardless of kill
+  signal. Format: UTC ISO stamp, event name, key=value fields. Never log
+  payloads (no message content, no tool arguments beyond a length, no model
+  output beyond a length) — counts/sizes/timings only.
+  """
+  stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+  print(stamp, event, " ".join(f"{k}={v}" for k, v in fields.items()),
+        flush=True)
+
+
+def _exc_head(exc):
+  """First 120 chars of an exception, flattened to one line for logging."""
+  return str(exc)[:120].replace("\n", " ").replace("\r", " ")
 
 SYSTEM = """You are an expert engineer working on a task in a Linux container with no internet access. Your tools \
 act inside it, and bash starts in {workdir}. Read the task and the files it points to before you start. Compute with \
@@ -231,7 +259,7 @@ async def run_tool(session, fn):
     return f"error: {type(exc).__name__}: {exc}"
 
 
-async def recover(session, messages, exc, waits, until):
+async def recover(session, messages, exc, waits, until, step=0):
   """Handles a failed model call and returns whether to retry.
 
   On a 400 context-overflow error, shortens the oldest tool results. On a rate
@@ -243,23 +271,40 @@ async def recover(session, messages, exc, waits, until):
     session: Active `taskbridge.Session` for the task.
     messages: The conversation, shortened in place when the context is full.
     exc: The `openai.APIError` the call raised.
-    waits: Iterator over the remaining intervals in `RETRY_WAITS`.
+    waits: List of the remaining intervals in `RETRY_WAITS`, consumed
+      from the front (a list, not an iterator, so the RECOVER log line can
+      report how many waits are left).
     until: Seconds before the time limit at which the wrap-up starts.
+    step: Agent step number, for the RECOVER log lines.
 
   Returns:
     `True` to retry the call, `False` to re-raise.
   """
   status = getattr(exc, "status_code", None)  # None: no HTTP answer
   if status == 400 and CONTEXT_FULL.search(str(exc)):
-    return await shorten(session, messages)
-  wait = next(waits, None)
+    shortened = await shorten(session, messages)
+    if not shortened:
+      _log("RECOVER_GIVE_UP", step=step, exc_type=type(exc).__name__,
+           exc_first120=_exc_head(exc),
+           status=status if status is not None else "none",
+           wait="none", waits_left=len(waits))
+    return shortened
+  wait = waits.pop(0) if waits else None
   if wait is None or not (
       status is None or status in (408, 409, 429) or status >= 500
   ):
+    _log("RECOVER_GIVE_UP", step=step, exc_type=type(exc).__name__,
+         exc_first120=_exc_head(exc),
+         status=status if status is not None else "none",
+         wait=wait if wait is not None else "none", waits_left=len(waits))
     return False
   left = session.time_left()
   if left is not None and left > until:
     wait = min(wait, left - until)
+  _log("RECOVER", step=step, exc_type=type(exc).__name__,
+       exc_first120=_exc_head(exc),
+       status=status if status is not None else "none",
+       wait=wait, waits_left=len(waits))
   await session.log(
       f"model call failed ({str(exc)[:200]}); again in {wait:.0f} s"
   )
@@ -298,7 +343,7 @@ async def shorten(session, messages):
   return True
 
 
-async def has_deliverable(session, marker):
+async def has_deliverable(session, marker, step=0):
   """Returns whether the agent has written any file since the run started.
 
   Checks the container paths that can hold a deliverable (the task world's
@@ -310,10 +355,12 @@ async def has_deliverable(session, marker):
   Args:
     session: Active `taskbridge.Session` for the task.
     marker: Path of the start-of-run marker file in the container, or None.
+    step: Agent step number, for the DELIVERABLE_CHECK log line.
 
   Returns:
     True when a file written after the run started was found, else False.
   """
+  check_started = time.monotonic()
   if marker is not None:
     command = (
         "find /filesystem /app -maxdepth 6 -type f -newer "
@@ -329,8 +376,13 @@ async def has_deliverable(session, marker):
   except taskbridge.Cancelled:
     raise
   except Exception:  # pylint: disable=broad-exception-caught
+    _log("DELIVERABLE_CHECK", step=step, marker_ok=marker is not None,
+         found=False, elapsed=round(time.monotonic() - check_started, 1))
     return False
-  return bool((result.get("output") or "").strip())
+  found = bool((result.get("output") or "").strip())
+  _log("DELIVERABLE_CHECK", step=step, marker_ok=marker is not None,
+       found=found, elapsed=round(time.monotonic() - check_started, 1))
+  return found
 
 
 class StalledTurn(Exception):
@@ -363,7 +415,7 @@ def _step_line(step, wall, started, usage):
   return f"step {step}: started {stamp}, took {took:.1f} s, {tokens}"
 
 
-async def call_model(session, messages, wrap_up, use_usage):
+async def call_model(session, messages, wrap_up, use_usage, step=0):
   """Streams one model turn and returns (turn, cut, usage).
 
   `turn` is the assistant message as a dict in the shape the non-streaming
@@ -382,12 +434,16 @@ async def call_model(session, messages, wrap_up, use_usage):
     messages: The conversation to send, already cache-marked.
     wrap_up: Whether the wrap-up deadline applies (forces tool_choice none).
     use_usage: Whether to ask for usage in the final chunk.
+    step: Agent step number, for the CALL_* log lines.
 
   Returns:
-    (turn, cut, usage) as described above.
+    (turn, cut, usage, finish_reason, chunks): the turn, cut flag and usage
+    as described above, plus the raw finish_reason (or None) and the chunk
+    count, for the TURN_EMPTY log line in solve().
 
   Raises:
-    StalledTurn: No chunk arrived within FIRST_TOKEN_TIMEOUT.
+    StalledTurn: No chunk arrived within FIRST_TOKEN_TIMEOUT, or no
+      response headers arrived within CREATE_TIMEOUT_SEC.
     StreamOptionsRejected: The endpoint rejected stream_options.
     openai.APIError: Any other endpoint error, for the caller to recover().
   """
@@ -404,8 +460,25 @@ async def call_model(session, messages, wrap_up, use_usage):
   }
   if use_usage:
     kwargs["stream_options"] = {"include_usage": True}
+  prompt_chars = 0
+  for m in messages:
+    content_m = m.get("content")
+    if isinstance(content_m, str):
+      prompt_chars += len(content_m)
+    elif isinstance(content_m, list):
+      for block in content_m:
+        if isinstance(block, dict) and isinstance(block.get("text"), str):
+          prompt_chars += len(block["text"])
+  _log("CALL_START", step=step, wrap_up=wrap_up, use_usage=use_usage,
+       prompt_chars=prompt_chars, prompt_msgs=len(messages))
   try:
-    stream = await client.chat.completions.create(**kwargs)
+    stream = await asyncio.wait_for(
+        client.chat.completions.create(**kwargs), CREATE_TIMEOUT_SEC
+    )
+  except asyncio.TimeoutError:
+    raise StalledTurn(
+        f"no response headers for {CREATE_TIMEOUT_SEC} s"
+    )
   except openai.APIError as exc:
     if (
         use_usage
@@ -414,12 +487,15 @@ async def call_model(session, messages, wrap_up, use_usage):
     ):
       raise StreamOptionsRejected(str(exc))
     raise
+  _log("CALL_HEADERS", step=step,
+       elapsed=round(time.monotonic() - started, 1))
   content, reasoning = "", ""
   tool_calls = {}
   finish_reason = None
   usage = None
   first_token = None
   chunks = 0
+  last_chunk_log = None  # monotonic time of the last CALL_CHUNK line
   try:
     while True:
       try:
@@ -429,6 +505,8 @@ async def call_model(session, messages, wrap_up, use_usage):
       except StopAsyncIteration:
         break
       except asyncio.TimeoutError:
+        _log("CALL_STALL", step=step, no_chunk_for=FIRST_TOKEN_TIMEOUT,
+             chunks=chunks, content_chars=len(content))
         raise StalledTurn(
             f"no model tokens for {FIRST_TOKEN_TIMEOUT} s; aborting the turn"
         )
@@ -465,9 +543,31 @@ async def call_model(session, messages, wrap_up, use_usage):
             part["function"]["name"] = call.function.name
           if call.function.arguments:
             part["function"]["arguments"] += call.function.arguments
+      now = time.monotonic()
+      if chunks % 50 == 0 and (
+          last_chunk_log is None or now - last_chunk_log >= 60
+      ):
+        last_chunk_log = now
+        _log("CALL_CHUNK", step=step, chunks=chunks,
+             content_chars=len(content), tool_calls=len(tool_calls),
+             elapsed=round(now - started, 1))
   finally:
-    await stream.close()
+    _log("CALL_CLOSE_START", step=step)
+    close_started = time.monotonic()
+    try:
+      await asyncio.wait_for(stream.close(), CLOSE_TIMEOUT_SEC)
+    except asyncio.TimeoutError:
+      _log("CALL_CLOSE_TIMEOUT", step=step,
+           elapsed=round(time.monotonic() - close_started, 1))
+    else:
+      _log("CALL_CLOSE_END", step=step,
+           elapsed=round(time.monotonic() - close_started, 1))
   total = time.monotonic() - started
+  _log("CALL_END", step=step, chunks=chunks, content_chars=len(content),
+       finish_reason=finish_reason, tool_calls=len(tool_calls),
+       usage=(f"{usage.prompt_tokens}/{usage.completion_tokens}"
+              if usage is not None else "none"),
+       elapsed=round(total, 1))
   await session.log(
       "model turn: started "
       + time.strftime("%H:%M:%S", time.localtime(wall_start))
@@ -490,7 +590,7 @@ async def call_model(session, messages, wrap_up, use_usage):
     turn["reasoning_content"] = reasoning
   if tool_calls:
     turn["tool_calls"] = [tool_calls[i] for i in sorted(tool_calls)]
-  return turn, finish_reason == "length", usage
+  return turn, finish_reason == "length", usage, finish_reason, chunks
 
 
 async def solve(session):
@@ -502,12 +602,16 @@ async def solve(session):
   Returns:
     The final summary message from the model.
   """
+  _log("START", model=MODEL, effort=EFFORT, max_retries=0, timeout=1800,
+       max_output_tokens=MAX_OUTPUT_TOKENS, wrap_up_sec=WRAP_UP_SEC,
+       draft_step=DRAFT_STEP, first_token_timeout=FIRST_TOKEN_TIMEOUT,
+       create_timeout=CREATE_TIMEOUT_SEC)
   messages = [
       {"role": "system", "content": SYSTEM.format(workdir=session.workdir)},
       {"role": "user", "content": session.instruction},
   ]
   # head: the start of an answer cut off at the output limit
-  nudges, head, waits = 0, "", iter(RETRY_WAITS)
+  nudges, head, waits = 0, "", list(RETRY_WAITS)
   use_usage = True  # ask for usage in the final stream chunk; cleared if rejected
   step = 0  # agent steps so far (one loop iteration each)
   step_started = step_wall = step_usage = None
@@ -531,6 +635,8 @@ async def solve(session):
     step_usage = None
     left = session.time_left()  # None when the task has no time limit
     wrap_up = left is not None and left < WRAP_UP_SEC
+    _log("STEP_START", step=step, time_left=left, wrap_up=wrap_up,
+         draft_sent=draft_sent, msgs=len(messages))
     if wrap_up and messages[-1:] != [WRAP_UP]:  # asked once, also on a retry
       messages.append(dict(WRAP_UP))
     if not draft_sent and (
@@ -542,30 +648,35 @@ async def solve(session):
         or step >= DRAFT_STEP
     ):
       draft_sent = True
-      if not await has_deliverable(session, marker):
+      deliverable = await has_deliverable(session, marker, step=step)
+      _log("DRAFT_CHECK", step=step, time_left=left,
+           has_deliverable=deliverable, fired=not deliverable)
+      if not deliverable:
         messages.append(dict(DRAFT))
     try:  # a call still running when the wrap-up starts is stopped
-      turn, cut, usage = await asyncio.wait_for(
-          call_model(session, marked(messages), wrap_up, use_usage),
+      turn, cut, usage, finish_reason, chunks = await asyncio.wait_for(
+          call_model(session, marked(messages), wrap_up, use_usage, step=step),
           None if left is None or wrap_up else left - WRAP_UP_SEC,
       )
     except StalledTurn as exc:
-      if await recover(session, messages, exc, waits, WRAP_UP_SEC):
+      if await recover(session, messages, exc, waits, WRAP_UP_SEC, step=step):
         continue
       raise
     except StreamOptionsRejected as exc:
       await session.log(
           f"stream_options rejected ({str(exc)[:200]}); retrying without usage"
       )
+      _log("CALL_NO_USAGE", step=step)
       use_usage = False
       continue
     except asyncio.TimeoutError:
+      _log("SOLVE_TIMEOUT", step=step, left=left)
       continue
     except openai.APIError as exc:
-      if await recover(session, messages, exc, waits, WRAP_UP_SEC):
+      if await recover(session, messages, exc, waits, WRAP_UP_SEC, step=step):
         continue
       raise
-    waits = iter(RETRY_WAITS)
+    waits = list(RETRY_WAITS)
     step_usage = usage
     if usage is not None:
       details = getattr(usage, "prompt_tokens_details", None)
@@ -588,6 +699,9 @@ async def solve(session):
             _step_line(step, step_wall, step_started, step_usage)
         )
         return session.final_message
+      _log("TURN_EMPTY", step=step, finish_reason=finish_reason,
+           chunks=chunks, content_chars=len(turn.get("content") or ""),
+           tool_calls=len(turn.get("tool_calls") or []), nudges=nudges)
       nudges, head = nudges + 1, text
       if turn.get("content"):  # cut off at the output limit
         messages.append(turn)
@@ -606,7 +720,13 @@ async def solve(session):
       await session.log(
           f"{call['function']['name']} {call['function']['arguments'][:200]}"
       )
+      _log("TOOL_REQ", step=step, tool=call["function"]["name"],
+           args_len=len(call["function"]["arguments"]))
+      tool_started = time.monotonic()
       content = await run_tool(session, call["function"])
+      _log("TOOL_RES", step=step, tool=call["function"]["name"],
+           out_chars=len(content),
+           elapsed=round(time.monotonic() - tool_started, 1))
       messages.append(
           {"role": "tool", "tool_call_id": call["id"], "content": content}
       )
