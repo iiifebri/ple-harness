@@ -132,7 +132,9 @@ code, not by hand. Batch all reading into one bash command per turn: never spend
 sed range; combine every file, grep, sed range, and conversion you need into one command and read the combined \
 output. Work to a time-boxed plan: write a first complete draft of every deliverable (including submission.zip) \
 within the first 60 minutes; this is a hard requirement, not a guideline; then refine it; never spend more than ~40% \
-of the remaining time only reading. Write each deliverable exactly where and in the format the task asks, then open \
+of the remaining time only reading. Before writing submission.zip, cross-check every label and number in the DXF \
+plan against design_record.json and the calculation sheets, and fix any mismatch (zone loads, collector forces, wall \
+forces) first. Write each deliverable exactly where and in the format the task asks, then open \
 it again to check it. When you are done, reply without calling a tool: a short summary of each deliverable, where it \
 is, and the key results."""
 
