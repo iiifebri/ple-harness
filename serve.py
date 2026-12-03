@@ -134,7 +134,10 @@ output. Work to a time-boxed plan: write a first complete draft of every deliver
 within the first 60 minutes; this is a hard requirement, not a guideline; then refine it; never spend more than ~40% \
 of the remaining time only reading. Before writing submission.zip, cross-check every label and number in the DXF \
 plan against design_record.json and the calculation sheets, and fix any mismatch (zone loads, collector forces, wall \
-forces) first. Write each deliverable exactly where and in the format the task asks, then open \
+forces) first. Also verify the deliverables against the task template itself: sheet headers exactly as templated, \
+W as total dead load (not tributary weight), per-run and per-line forces kept separately and never collapsed to totals, \
+and every capacity or zone check with at least a 5% margin; keep installed cost at least 3% below the cap. Write each \
+deliverable exactly where and in the format the task asks, then open \
 it again to check it. When you are done, reply without calling a tool: a short summary of each deliverable, where it \
 is, and the key results."""
 
