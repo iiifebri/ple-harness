@@ -55,14 +55,19 @@ FIRST_TOKEN_TIMEOUT = 600
 CREATE_TIMEOUT_SEC = 300
 # Seconds stream.close() may take before it is abandoned (R3).
 CLOSE_TIMEOUT_SEC = 30
+# DRAFT is a template: {step} is filled in at the append site in solve()
+# with the step the check fired on, so the text stays true whenever the
+# check fires (step-triggered or time-triggered). It must never again
+# claim a time position (the old wording claimed the run was past its
+# midpoint at step 12, which was 1.9% of a 6 h budget, and at step 22,
+# 8.6%).
 DRAFT = {
     "role": "user",
     "content": (
-        "You are past the halfway point of your time limit and no"
-        " deliverable file exists yet. Stop reading and write a complete"
-        " draft of every deliverable now (including submission.zip), then"
-        " keep refining it. A draft on disk is worth far more than a"
-        " perfect plan with no output."
+        "Step {step}: no deliverable file exists yet. Stop reading and"
+        " write a complete draft of every deliverable now (including"
+        " submission.zip), then keep refining it. A draft on disk is worth"
+        " far more than a perfect plan with no output."
     ),
 }
 # Nudge sent when a text-only turn would otherwise end the run with no
@@ -447,7 +452,15 @@ def _step_line(step, wall, started, usage):
   return f"step {step}: started {stamp}, took {took:.1f} s, {tokens}"
 
 
-async def call_model(session, messages, wrap_up, use_usage, step=0):
+# Forced tool_choice after an empty turn (fix H). Probe-verified 3 Dec 2026
+# against DeepSeek-V4.1-Flash via Hcnsec (streaming): the dict form is
+# accepted (HTTP 200, bash tool call emitted); the string "required" HANGS
+# (no response headers in 120 s, twice) and must never be used here.
+FORCE_TOOL_CHOICE = {"type": "function", "function": {"name": "bash"}}
+
+
+async def call_model(session, messages, wrap_up, use_usage, step=0,
+                     force_tool=False):
   """Streams one model turn and returns (turn, cut, usage).
 
   `turn` is the assistant message as a dict in the shape the non-streaming
@@ -465,6 +478,8 @@ async def call_model(session, messages, wrap_up, use_usage, step=0):
     session: Active `taskbridge.Session` for the task.
     messages: The conversation to send, already cache-marked.
     wrap_up: Whether the wrap-up deadline applies (forces tool_choice none).
+    force_tool: Whether the previous turn was empty (fix H): force a tool
+      call on this turn instead of "auto".
     use_usage: Whether to ask for usage in the final chunk.
     step: Agent step number, for the CALL_* log lines.
 
@@ -485,7 +500,8 @@ async def call_model(session, messages, wrap_up, use_usage, step=0):
       "model": MODEL,
       "messages": messages,
       "tools": TOOLS,
-      "tool_choice": "none" if wrap_up else "auto",
+      "tool_choice": "none" if wrap_up else (
+          FORCE_TOOL_CHOICE if force_tool else "auto"),
       "reasoning_effort": EFFORT,
       "max_completion_tokens": MAX_OUTPUT_TOKENS,
       "stream": True,
@@ -502,7 +518,8 @@ async def call_model(session, messages, wrap_up, use_usage, step=0):
         if isinstance(block, dict) and isinstance(block.get("text"), str):
           prompt_chars += len(block["text"])
   _log("CALL_START", step=step, wrap_up=wrap_up, use_usage=use_usage,
-       prompt_chars=prompt_chars, prompt_msgs=len(messages))
+       force_tool=force_tool, prompt_chars=prompt_chars,
+       prompt_msgs=len(messages))
   try:
     stream = await asyncio.wait_for(
         client.chat.completions.create(**kwargs), CREATE_TIMEOUT_SEC
@@ -644,6 +661,7 @@ async def solve(session):
   ]
   # head: the start of an answer cut off at the output limit
   nudges, head, waits = 0, "", list(RETRY_WAITS)
+  force_tool = False  # fix H: force a tool call on the next call after an empty turn
   use_usage = True  # ask for usage in the final stream chunk; cleared if rejected
   step = 0  # agent steps so far (one loop iteration each)
   step_started = step_wall = step_usage = None
@@ -696,10 +714,13 @@ async def solve(session):
       if deliverable:
         draft_done = True
       else:
-        messages.append(dict(DRAFT))
+        draft_msg = dict(DRAFT)
+        draft_msg["content"] = draft_msg["content"].format(step=step)
+        messages.append(draft_msg)
     try:  # a call still running when the wrap-up starts is stopped
       turn, cut, usage, finish_reason, chunks = await asyncio.wait_for(
-          call_model(session, marked(messages), wrap_up, use_usage, step=step),
+          call_model(session, marked(messages), wrap_up, use_usage, step=step,
+                     force_tool=force_tool),
           None if left is None or wrap_up else left - WRAP_UP_SEC,
       )
     except StalledTurn as exc:
@@ -766,6 +787,7 @@ async def solve(session):
            chunks=chunks, content_chars=len(turn.get("content") or ""),
            tool_calls=len(turn.get("tool_calls") or []), nudges=nudges)
       nudges, head = nudges + 1, text
+      force_tool = True  # fix H: the next call must force a tool call
       if turn.get("content"):  # cut off at the output limit
         messages.append(turn)
       messages.append({
@@ -778,6 +800,7 @@ async def solve(session):
       })
       continue
     nudges, head = 0, ""
+    force_tool = False  # fix H: a tool turn succeeded, back to "auto"
     messages.append(turn)
     for call in turn["tool_calls"]:
       await session.log(
