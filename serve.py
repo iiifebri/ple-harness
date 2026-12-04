@@ -36,6 +36,24 @@ MAX_EFFORT_MODELS = ("claude", "glm", "gpt-6", "deepseek-v4")
 EFFORT = os.environ.get("REASONING_EFFORT") or (
     "max" if any(m in MODEL.lower() for m in MAX_EFFORT_MODELS) else "high"
 )
+# Effort ladder for cut-turn recovery (fix I): after a turn ends cut at the
+# output limit, the retry steps one rung down so the same prompt + smaller
+# reasoning budget can fit inside the cap. "max" is the top rung.
+EFFORT_STEPS = ("low", "medium", "high", "max")
+
+
+def _step_down_effort(effort):
+  """Returns one rung below `effort` on EFFORT_STEPS, or "medium" if unknown.
+
+  Used only for the retry after a cut empty turn (fix I). Never raises.
+  """
+  try:
+    i = EFFORT_STEPS.index(effort)
+  except ValueError:
+    return "medium"
+  return EFFORT_STEPS[max(0, i - 1)]
+
+
 WRAP_UP_SEC = 240  # ask for the summary this long before the time limit
 WRAP_UP = {
     "role": "user",
@@ -137,7 +155,9 @@ code, not by hand. Batch all reading into one bash command per turn: never spend
 sed range; combine every file, grep, sed range, and conversion you need into one command and read the combined \
 output. Work to a time-boxed plan: write a first complete draft of every deliverable (including submission.zip) \
 within the first 60 minutes; this is a hard requirement, not a guideline; then refine it; never spend more than ~40% \
-of the remaining time only reading. Before writing submission.zip, cross-check every label and number in the DXF \
+of the remaining time only reading. By step 15 you MUST have at least one deliverable file under output/ (even \
+a rough draft); a starter scaffold is in work/draft-scaffold/ — fill it in and copy the finished files to output/. \
+Before writing submission.zip, cross-check every label and number in the DXF \
 plan against design_record.json and the calculation sheets, and fix any mismatch (zone loads, collector forces, wall \
 forces) first. Also verify the deliverables against the task template itself: sheet headers exactly as templated, \
 W as total dead load (not tributary weight), per-run and per-line forces kept separately and never collapsed to totals, \
@@ -460,7 +480,7 @@ FORCE_TOOL_CHOICE = {"type": "function", "function": {"name": "bash"}}
 
 
 async def call_model(session, messages, wrap_up, use_usage, step=0,
-                     force_tool=False):
+                     force_tool=False, effort=None):
   """Streams one model turn and returns (turn, cut, usage).
 
   `turn` is the assistant message as a dict in the shape the non-streaming
@@ -480,6 +500,8 @@ async def call_model(session, messages, wrap_up, use_usage, step=0,
     wrap_up: Whether the wrap-up deadline applies (forces tool_choice none).
     force_tool: Whether the previous turn was empty (fix H): force a tool
       call on this turn instead of "auto".
+    effort: Reasoning effort for this call (fix I): the stepped-down rung
+      after a cut empty turn, or None for the configured EFFORT.
     use_usage: Whether to ask for usage in the final chunk.
     step: Agent step number, for the CALL_* log lines.
 
@@ -502,7 +524,7 @@ async def call_model(session, messages, wrap_up, use_usage, step=0,
       "tools": TOOLS,
       "tool_choice": "none" if wrap_up else (
           FORCE_TOOL_CHOICE if force_tool else "auto"),
-      "reasoning_effort": EFFORT,
+      "reasoning_effort": effort if effort is not None else EFFORT,
       "max_completion_tokens": MAX_OUTPUT_TOKENS,
       "stream": True,
   }
@@ -518,8 +540,8 @@ async def call_model(session, messages, wrap_up, use_usage, step=0,
         if isinstance(block, dict) and isinstance(block.get("text"), str):
           prompt_chars += len(block["text"])
   _log("CALL_START", step=step, wrap_up=wrap_up, use_usage=use_usage,
-       force_tool=force_tool, prompt_chars=prompt_chars,
-       prompt_msgs=len(messages))
+       force_tool=force_tool, effort=effort if effort is not None else EFFORT,
+       prompt_chars=prompt_chars, prompt_msgs=len(messages))
   try:
     stream = await asyncio.wait_for(
         client.chat.completions.create(**kwargs), CREATE_TIMEOUT_SEC
@@ -662,6 +684,7 @@ async def solve(session):
   # head: the start of an answer cut off at the output limit
   nudges, head, waits = 0, "", list(RETRY_WAITS)
   force_tool = False  # fix H: force a tool call on the next call after an empty turn
+  retry_effort = None  # fix I: stepped-down effort for the retry after a cut empty turn; None = configured EFFORT
   use_usage = True  # ask for usage in the final stream chunk; cleared if rejected
   step = 0  # agent steps so far (one loop iteration each)
   step_started = step_wall = step_usage = None
@@ -673,6 +696,17 @@ async def solve(session):
     raise
   except Exception:  # pylint: disable=broad-exception-caught
     marker = None
+  # Fix I (complement): a starter scaffold lowers the activation energy of
+  # the first write. It lives under work/draft-scaffold/ so has_deliverable()
+  # stays honest — only files under output/ (or submission.zip) count.
+  try:
+    await session.write_file(
+        "work/draft-scaffold/README.md",
+        "Draft scaffold: create your deliverable files under output/ now —"
+        " a rough draft on disk beats a perfect plan with no output. Take"
+        " the deliverables list from the task instruction.")
+  except Exception:  # pylint: disable=broad-exception-caught
+    pass  # scaffold is best-effort; a failure here must never kill the run
   draft_sent = False  # the DRAFT check has fired at least once
   draft_last_step = 0  # step of the last DRAFT check; 0 = never fired (E2)
   draft_done = False  # True once a deliverable exists: stop checking (E2)
@@ -720,7 +754,7 @@ async def solve(session):
     try:  # a call still running when the wrap-up starts is stopped
       turn, cut, usage, finish_reason, chunks = await asyncio.wait_for(
           call_model(session, marked(messages), wrap_up, use_usage, step=step,
-                     force_tool=force_tool),
+                     force_tool=force_tool, effort=retry_effort),
           None if left is None or wrap_up else left - WRAP_UP_SEC,
       )
     except StalledTurn as exc:
@@ -786,6 +820,15 @@ async def solve(session):
       _log("TURN_EMPTY", step=step, finish_reason=finish_reason,
            chunks=chunks, content_chars=len(turn.get("content") or ""),
            tool_calls=len(turn.get("tool_calls") or []), nudges=nudges)
+      if cut:
+        # Fix I: the identical retry would die identically — shrink the
+        # prompt and step the reasoning effort down so the forced tool call
+        # has budget left to be emitted.
+        msgs_before = len(messages)
+        await shorten(session, messages)
+        retry_effort = _step_down_effort(retry_effort or EFFORT)
+        _log("CUT_RECOVER", step=step, msgs_before=msgs_before,
+             msgs_after=len(messages), effort=retry_effort)
       nudges, head = nudges + 1, text
       force_tool = True  # fix H: the next call must force a tool call
       if turn.get("content"):  # cut off at the output limit
@@ -801,6 +844,7 @@ async def solve(session):
       continue
     nudges, head = 0, ""
     force_tool = False  # fix H: a tool turn succeeded, back to "auto"
+    retry_effort = None  # fix I: back to the configured effort
     messages.append(turn)
     for call in turn["tool_calls"]:
       await session.log(
