@@ -479,6 +479,70 @@ def _step_line(step, wall, started, usage):
 FORCE_TOOL_CHOICE = {"type": "function", "function": {"name": "bash"}}
 
 
+# DSML-formatted tool calls (fix J). The model sometimes emits a tool call
+# as plain text instead of a native tool call — notably in wrap-up, where
+# tool_choice is "none" and no native call can arrive. Observed form
+# (kit check v10 smoke run, step 3):
+#   <|DSML| tool_calls|> <|DSML| invoke name="bash">
+#   <|DSML| parameter name="command" string="true">...command...</|DSML|
+#   parameter> </|DSML| invoke> </|DSML| tool_calls|>
+# Only the three tools the model knows can be invoked, and only with
+# their required parameters present; anything else is skipped, never
+# executed blind. A parameter value is the raw text between its tags
+# (newlines included), never JSON.
+_DSML_TOOLS_OPEN = "<|DSML| tool_calls|>"
+_DSML_TOOLS_CLOSE = "</|DSML| tool_calls|>"
+_DSML_INVOKE_RE = re.compile(
+    r'<\|DSML\| invoke name="([^"]+)"[^>]*>(.*?)</\|DSML\| invoke>', re.S)
+_DSML_PARAM_RE = re.compile(
+    r'<\|DSML\| parameter name="([^"]+)"[^>]*>(.*?)</\|DSML\| parameter>',
+    re.S)
+_DSML_TOOLS = {"bash": ("command",), "read_file": ("path",),
+               "write_file": ("path", "content")}
+
+
+def _parse_dsml_calls(text):
+  """Parses DSML-formatted tool calls out of a text-only turn (fix J).
+
+  Returns a list of (tool name, arguments dict) pairs in the order they
+  appear, or [] when the text holds no complete, well-formed DSML call.
+  Only the first <|DSML| tool_calls|> block is read; an unclosed block, an
+  invoke without a known tool name, or an invoke missing a required
+  parameter is skipped. Never raises: malformed DSML falls back to
+  ordinary text handling, so a parse failure can never kill the run.
+
+  Args:
+    text: The turn's text (head + content, so a call cut across two
+      turns still parses once complete).
+
+  Returns:
+    The parsed (name, args) pairs, possibly empty.
+  """
+  try:
+    start = text.find(_DSML_TOOLS_OPEN)
+    if start < 0:
+      return []
+    end = text.find(_DSML_TOOLS_CLOSE,
+                    start + len(_DSML_TOOLS_OPEN))
+    if end < 0:
+      return []  # unclosed block: a cut turn, not a call
+    block = text[start + len(_DSML_TOOLS_OPEN):end]
+    calls = []
+    for invoke in _DSML_INVOKE_RE.finditer(block):
+      required = _DSML_TOOLS.get(invoke.group(1))
+      if required is None:
+        continue  # unknown tool: skip, never execute blind
+      args = {}
+      for param in _DSML_PARAM_RE.finditer(invoke.group(2)):
+        args[param.group(1)] = param.group(2)
+      if any(p not in args for p in required):
+        continue  # missing a required argument: skip
+      calls.append((invoke.group(1), args))
+    return calls
+  except Exception:  # pylint: disable=broad-exception-caught
+    return []  # never let a parse failure kill the run
+
+
 async def call_model(session, messages, wrap_up, use_usage, step=0,
                      force_tool=False, effort=None):
   """Streams one model turn and returns (turn, cut, usage).
@@ -793,18 +857,76 @@ async def solve(session):
     # call that comes back without its thought signature, which is one of the
     # endpoint's own fields.
     if wrap_up or not turn.get("tool_calls"):
-      if wrap_up or nudges == MAX_NUDGES:
-        # Wrap-up, or the shared nudge budget is spent: return whatever the
-        # model just said, even with no deliverable (documented fallback).
-        await session.log(
-            _step_line(step, step_wall, step_started, step_usage)
-        )
-        return session.final_message
+      # Fix J (J1): the model sometimes emits its tool call as
+      # DSML-formatted plain text instead of a native tool call — notably
+      # in wrap-up, where tool_choice is "none" and no native call can
+      # arrive (the v10 smoke run died exactly this way: a DSML printf
+      # that would have written /app/hello.txt was accepted as the final
+      # message). Parse it and run it as a tool turn; never return it as
+      # the final message. Checked before any return below.
+      dsml_calls = [
+          {
+              "id": "dsml-%d-%d" % (step, i),
+              "type": "function",
+              "function": {
+                  "name": name,
+                  "arguments": json.dumps(args, allow_nan=False),
+              },
+          }
+          for i, (name, args) in enumerate(_parse_dsml_calls(text))
+      ]
+      if dsml_calls:
+        _log("DSML_CALLS", step=step, calls=len(dsml_calls),
+             tools=",".join(c["function"]["name"] for c in dsml_calls),
+             content_chars=len(text))
+        nudges, head = 0, ""
+        force_tool = False  # a tool turn succeeded, back to "auto"
+        retry_effort = None  # back to the configured effort
+        synth = {"role": "assistant", "tool_calls": dsml_calls}
+        if turn.get("content"):
+          synth["content"] = turn["content"]
+        if turn.get("reasoning_content"):
+          synth["reasoning_content"] = turn["reasoning_content"]
+        messages.append(synth)
+        for call in dsml_calls:
+          await session.log(
+              f"{call['function']['name']} "
+              f"{call['function']['arguments'][:200]}"
+          )
+          _log("TOOL_REQ", step=step, tool=call["function"]["name"],
+               args_len=len(call["function"]["arguments"]))
+          tool_started = time.monotonic()
+          content = await run_tool(session, call["function"])
+          _log("TOOL_RES", step=step, tool=call["function"]["name"],
+               out_chars=len(content),
+               elapsed=round(time.monotonic() - tool_started, 1))
+          messages.append(
+              {"role": "tool", "tool_call_id": call["id"],
+               "content": content}
+          )
+        if left is not None:
+          messages[-1][
+              "content"
+          ] += f"\n[{int(session.time_left() // 60)} minutes left]"
+        continue
+      if "<|DSML|" in text:
+        # DSML-shaped text that did not parse into a call (unclosed
+        # block, unknown tool, missing argument): fall back to ordinary
+        # text handling, but leave a trace for diagnosis.
+        _log("DSML_IGNORED", step=step, content_chars=len(text))
       if turn.get("content") and not cut:
-        # A text-only turn that looks like a final answer (E1): accept it
-        # only when a deliverable exists on disk. Without one, log the gate
-        # and nudge the model back to tool calls, sharing the MAX_NUDGES
-        # budget with TURN_EMPTY.
+        # A text-only turn that looks like a final answer (E1 + J2):
+        # accept it only when a deliverable exists on disk, or when the
+        # shared nudge budget is spent. Without either, log the gate and
+        # nudge the model back to tool calls — in wrap-up too (J2): the
+        # old wrap-up bypass ended runs with no deliverable, which is
+        # exactly what the v10 smoke run did. The budget still bounds
+        # the nudges, so the run cannot loop here forever.
+        if nudges >= MAX_NUDGES:
+          await session.log(
+              _step_line(step, step_wall, step_started, step_usage)
+          )
+          return session.final_message
         deliverable = await has_deliverable(session, marker, step=step)
         if deliverable:
           await session.log(
@@ -817,6 +939,15 @@ async def solve(session):
         messages.append(turn)
         messages.append(dict(NO_DELIVERABLE))
         continue
+      # Empty or cut turn: wrap-up, or the shared nudge budget spent,
+      # returns whatever the model just said (documented fallback). A cut
+      # empty turn in wrap-up returns at once with no step-down (fix I
+      # i5) — the E1 gate above never runs for it.
+      if wrap_up or nudges == MAX_NUDGES:
+        await session.log(
+            _step_line(step, step_wall, step_started, step_usage)
+        )
+        return session.final_message
       _log("TURN_EMPTY", step=step, finish_reason=finish_reason,
            chunks=chunks, content_chars=len(turn.get("content") or ""),
            tool_calls=len(turn.get("tool_calls") or []), nudges=nudges)
